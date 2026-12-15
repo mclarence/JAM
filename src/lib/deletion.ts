@@ -92,8 +92,8 @@ export function isSoftDeleted(object: AssetObject, configs: DeletionConfigs, con
     attr.objectAttributeValues.some((value) => (value.value ?? value.displayValue)?.toLocaleLowerCase() === marker.value.raw.toLocaleLowerCase()));
 }
 
-/** Find ORDER BY outside quoted literals, attribute names, and nested AQL expressions. */
-function orderByIndex(query: string) {
+/** Find a keyword outside quoted literals, attribute names, and nested AQL expressions. */
+function topLevelKeywordIndex(query: string, keyword: RegExp) {
   let quoted = false;
   let depth = 0;
   for (let i = 0; i < query.length; i++) {
@@ -102,23 +102,30 @@ function orderByIndex(query: string) {
     if (quoted) continue;
     if (query[i] === "(") depth++;
     if (query[i] === ")") depth--;
-    if (!depth && (i === 0 || /\s/.test(query[i - 1])) && /^ORDER\s+BY\s/i.test(query.slice(i))) return i;
+    if (!depth && (i === 0 || /\s|\)/.test(query[i - 1])) && keyword.test(query.slice(i))) return i;
   }
   return -1;
 }
 
 /** Apply exclusions before paging/counting, including when permanent deletion is selected later. */
 export function excludeDeleted(query: string, configs: DeletionConfigs, connection: ConnectionInfo | null) {
+  const index = topLevelKeywordIndex(query, /^ORDER\s+BY\s/i);
+  const where = index < 0 ? query : query.slice(0, index).trim();
+  const order = index < 0 ? "" : ` ${query.slice(index)}`;
+  // The asset grid already scopes the query to one type. Keep that scope at the
+  // top level rather than adding a competing objectTypeId inequality in an OR.
+  const scopedType = topLevelKeywordIndex(where, /^OR\b/i) < 0
+    ? /^objectTypeId\s*=\s*(\d+)(?:\s+AND\b|$)/i.exec(where.trim())?.[1]
+    : undefined;
   const clauses = workspaceDeletions(configs, connection).flatMap(({ typeId, config }) => {
     if (!config.marker?.value.raw || !/^\d+$/.test(typeId)) return [];
+    if (scopedType && Number(typeId) !== Number(scopedType)) return [];
     const attr = aqlAttr(config.marker.attributeName);
+    if (scopedType) return [`(${attr} IS EMPTY OR ${attr} != ${aqlString(config.marker.value.raw)})`];
     return [`(objectTypeId != ${Number(typeId)} OR ${attr} IS EMPTY OR ${attr} != ${aqlString(config.marker.value.raw)})`];
   });
   if (!clauses.length) return query;
-  const index = orderByIndex(query);
-  const where = index < 0 ? query : query.slice(0, index).trim();
-  const order = index < 0 ? "" : ` ${query.slice(index)}`;
-  return `(${where}) AND ${clauses.join(" AND ")}${order}`;
+  return `${scopedType ? where : `(${where})`} AND ${clauses.join(" AND ")}${order}`;
 }
 
 export function deletionSummary(config: DeletionConfig, count = 1) {

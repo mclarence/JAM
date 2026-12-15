@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { AttrType, DefaultType, type AssetObject, type ConnectionInfo, type ObjectTypeAttribute } from "@/api/types";
 import { deletionScope, excludeDeleted, isMarkerAttribute, isSoftDeleted, parseDeletionConfigs, validateDeletion, type DeletionConfig } from "./deletion";
+import { buildAssetsQuery } from "./aql";
 
 const connection: ConnectionInfo = { cloudId: "cloud", workspaceId: "workspace", siteUrl: "https://example.invalid", email: "test@example.invalid" };
 const marker: ObjectTypeAttribute = { id: "10", name: 'Asset "Tag"', type: AttrType.Default, defaultType: { id: DefaultType.Text, name: "Text" }, maximumCardinality: 1 };
@@ -8,6 +9,33 @@ const config: DeletionConfig = { method: "soft", marker: { attributeId: marker.i
 const configs = { [deletionScope(connection, "1")]: config };
 
 describe("deletion configuration and visibility", () => {
+  it("keeps a reference-name search scoped to its type without a competing type inequality", () => {
+    const query = buildAssetsQuery({
+      objectTypeId: "1", search: "Clarence", rawAql: '"Room" = "Lab" OR "Room" IS EMPTY',
+      attributes: [{ id: "employee", name: "Assigned to Employee", type: AttrType.ObjectReference }],
+    });
+    const exclusion = '"Asset \\"Tag\\"" IS EMPTY OR "Asset \\"Tag\\"" != "DELETED\\\\ \\"yes\\""';
+    const filtered = excludeDeleted(query.full, configs, connection);
+    expect(filtered).toBe(`${query.where} AND (${exclusion}) ORDER BY Key ASC`);
+    expect(filtered).toContain('"Assigned to Employee".label LIKE "Clarence"');
+    expect(filtered).not.toContain("objectTypeId !=");
+    expect(excludeDeleted(query.where, configs, connection)).toBe(`${query.where} AND (${exclusion})`);
+  });
+  it("only applies the matching type's marker to a scoped query", () => {
+    const multiple = { ...configs, [deletionScope(connection, "2")]: {
+      method: "soft" as const, marker: { attributeId: "20", attributeName: "Other marker", value: { raw: "DELETE", display: "DELETE" } },
+    } };
+    expect(excludeDeleted("objectTypeId = 1 ORDER BY Key ASC", multiple, connection))
+      .toBe(excludeDeleted("objectTypeId = 1 ORDER BY Key ASC", configs, connection));
+    expect(excludeDeleted("objectTypeId = 3 ORDER BY Key ASC", multiple, connection)).toBe("objectTypeId = 3 ORDER BY Key ASC");
+  });
+  it("preserves top-level alternatives and ignores OR inside quoted or nested clauses", () => {
+    const unscoped = 'objectTypeId = 1 AND "Room" = "Lab" OR Key = "DEV-2"';
+    expect(excludeDeleted(unscoped, configs, connection)).toMatch(/^\(objectTypeId = 1 AND .*\) AND \(objectTypeId != 1 OR /);
+    const scoped = 'objectTypeId = 1 AND ("Room" = "OR ORDER BY" OR "Room" IS EMPTY)';
+    expect(excludeDeleted(scoped, configs, connection)).toMatch(/^objectTypeId = 1 AND .* AND \("Asset/);
+    expect(excludeDeleted(scoped, configs, connection)).not.toContain("objectTypeId !=");
+  });
   it("defaults to no filtering and scopes exclusions to cloud, workspace and type", () => {
     const query = 'objectTypeId = 1 OR Key = "ASSET-2" ORDER BY Key ASC';
     expect(excludeDeleted(query, {}, connection)).toBe(query);

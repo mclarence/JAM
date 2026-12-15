@@ -11,6 +11,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from ".
 import { AssetsPage } from "../../../src/pages/AssetsPage";
 import { TitleBar } from "../../../src/components/layout/TitleBar";
 import { TooltipProvider } from "../../../src/components/ui/overlays";
+import { deletionScope, excludeDeleted, isSoftDeleted } from "../../../src/lib/deletion";
 import { useSettings } from "../../../src/store/settings";
 import { useUi } from "../../../src/store/ui";
 import "../../../src/index.css";
@@ -18,6 +19,7 @@ import "../../../src/index.css";
 const type = { id: "1", name: "Devices", objectSchemaId: "1" };
 const params = new URLSearchParams(location.search);
 const searchMode = params.get("mode") === "search";
+const softDelete = searchMode && params.has("softDelete");
 const connection: ConnectionInfo = {
   cloudId: "test",
   workspaceId: "test",
@@ -60,6 +62,16 @@ if (searchMode) {
     attributes: [{ objectTypeAttributeId: "name", objectAttributeValues: [{ value: "Device 3" }] }],
   });
 }
+if (softDelete) {
+  attributes.push({ id: "asset-tag", name: "Asset Tag", type: AttrType.Default, defaultType: { id: DefaultType.Text, name: "Text" } });
+  // One live match has a tag, another has no tag, and a third match is deleted.
+  objects[0].attributes.push({ objectTypeAttributeId: "asset-tag", objectAttributeValues: [{ value: "DEV001" }] });
+  objects.push({
+    ...objects[0], id: "4", objectKey: "DEV-4", label: "Deleted device",
+    attributes: objects[0].attributes.map((attr) => attr.objectTypeAttributeId === "asset-tag"
+      ? { ...attr, objectAttributeValues: [{ value: "DELETE" }] } : attr),
+  });
+}
 
 const searches: { query: string; startAt: number }[] = [];
 const counts: string[] = [];
@@ -81,9 +93,10 @@ const pageWait = params.has("pausePage")
 
 function listMatches(query: string) {
   if (!listMode) return objects;
+  const visible = objects.filter((object) => !softDelete || !isSoftDeleted(object, useSettings.getState().deletions, connection));
   const clauses = [...query.matchAll(/(Key|"[^"]+"(?:\.label)?) (LIKE|=) ("(?:\\.|[^"\\])*")/g)];
-  if (!clauses.length) return objects;
-  return objects.filter((object) => clauses.some(([, field, operator, quoted]) => {
+  if (!clauses.length) return visible;
+  return visible.filter((object) => clauses.some(([, field, operator, quoted]) => {
     const value = JSON.parse(quoted) as string;
     const name = field.replace(/\.label$/, "").slice(1, -1);
     const attr = attributes.find((attribute) => attribute.name === name);
@@ -94,6 +107,8 @@ function listMatches(query: string) {
     return actuals.some((actual) => operator === "=" ? actual.toLowerCase() === value.toLowerCase() : actual.toLowerCase().includes(value.toLowerCase()));
   }));
 }
+
+const visibleQuery = (query: string) => softDelete ? excludeDeleted(query, useSettings.getState().deletions, connection) : query;
 
 const fixture = {
   searches,
@@ -138,10 +153,12 @@ assetsApi.listObjectTypes = async () => [type];
 assetsApi.getObjectTypeAttributes = async () => attributes;
 assetsApi.listStatusTypes = async () => [];
 assetsApi.countObjects = async (query) => {
+  query = visibleQuery(query);
   counts.push(query);
   return listMatches(query).length;
 };
 assetsApi.searchObjects = async (query, startAt = 0, maxResults = 100) => {
+  query = visibleQuery(query);
   searches.push({ query, startAt });
   if (listError) throw new Error(listError);
   if (startAt > 0 && pageWait) await pageWait;
@@ -158,6 +175,7 @@ assetsApi.searchObjects = async (query, startAt = 0, maxResults = 100) => {
   });
 };
 assetsApi.searchExportObjects = async (query, startAt = 0, selected = false) => {
+  if (!selected) query = visibleQuery(query);
   searches.push({ query, startAt });
   if (waitForRead) await waitForRead;
   if (readError) {
@@ -189,6 +207,9 @@ if (params.get("mode") === "assets" || params.get("mode") === "presets" || listM
   });
   useSettings.setState({
     schemaId: "1", objectTypeId: "1", columns: {}, rules: [],
+    deletions: softDelete ? { [deletionScope(connection, "1")]: {
+      method: "soft", marker: { attributeId: "asset-tag", attributeName: "Asset Tag", value: { raw: "DELETE", display: "DELETE" } },
+    } } : {},
     ...(params.get("mode") === "presets" ? {} : { aqlPresets: [] }),
   });
   useUi.setState({ editing: null, staleAssets: {}, search: "", rawAql: "" });
