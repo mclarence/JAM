@@ -9,11 +9,15 @@ import { AttrType, DefaultType, type AssetObject, type ConnectionInfo, type Obje
 import { ExportAssetsDialog } from "../../../src/components/assets/ExportAssetsDialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../src/components/ui/select";
 import { AssetsPage } from "../../../src/pages/AssetsPage";
+import { TitleBar } from "../../../src/components/layout/TitleBar";
+import { TooltipProvider } from "../../../src/components/ui/overlays";
 import { useSettings } from "../../../src/store/settings";
 import { useUi } from "../../../src/store/ui";
 import "../../../src/index.css";
 
 const type = { id: "1", name: "Devices", objectSchemaId: "1" };
+const params = new URLSearchParams(location.search);
+const searchMode = params.get("mode") === "search";
 const connection: ConnectionInfo = {
   cloudId: "test",
   workspaceId: "test",
@@ -40,6 +44,23 @@ const objects: AssetObject[] = ["Lab", "Office"].map((room, index) => {
   };
 });
 
+if (searchMode) {
+  for (const [id, name, labels] of [
+    ["employee", "Assigned to Employee", ["Alex Employee", "Jamie Employee"]],
+    ["student", "Assigned to Student", ["Casey Student", "Alex Student"]],
+  ] as const) {
+    attributes.push({ id, name, type: AttrType.ObjectReference });
+    objects.forEach((object, index) => object.attributes.push({
+      objectTypeAttributeId: id,
+      objectAttributeValues: [{ referencedObject: { id: `${id}-${index}`, objectKey: `${id.toUpperCase()}-${index}`, label: labels[index] } }],
+    }));
+  }
+  objects.push({
+    ...objects[0], id: "3", objectKey: "DEV-3", label: "Device 3",
+    attributes: [{ objectTypeAttributeId: "name", objectAttributeValues: [{ value: "Device 3" }] }],
+  });
+}
+
 const searches: { query: string; startAt: number }[] = [];
 const counts: string[] = [];
 const completedPages: number[] = [];
@@ -52,8 +73,7 @@ let waitForRead: Promise<void> | undefined;
 let releaseRead: (() => void) | undefined;
 let savePath: string | null = "/fixture/assets.csv";
 let listError: string | undefined;
-const params = new URLSearchParams(location.search);
-const listMode = params.get("mode") === "list";
+const listMode = params.get("mode") === "list" || searchMode;
 let releasePage: (() => void) | undefined;
 const pageWait = params.has("pausePage")
   ? new Promise<void>((resolve) => { releasePage = resolve; })
@@ -61,14 +81,17 @@ const pageWait = params.has("pausePage")
 
 function listMatches(query: string) {
   if (!listMode) return objects;
-  const clauses = [...query.matchAll(/(Key|"Name"|"Room") (LIKE|=) ("(?:\\.|[^"\\])*")/g)];
+  const clauses = [...query.matchAll(/(Key|"[^"]+"(?:\.label)?) (LIKE|=) ("(?:\\.|[^"\\])*")/g)];
   if (!clauses.length) return objects;
   return objects.filter((object) => clauses.some(([, field, operator, quoted]) => {
     const value = JSON.parse(quoted) as string;
-    const actual = field === "Key" ? object.objectKey
-      : object.attributes.find((attribute) => attribute.objectTypeAttributeId === field.slice(1, -1).toLowerCase())
-        ?.objectAttributeValues[0]?.value ?? "";
-    return operator === "=" ? actual === value : actual.includes(value);
+    const name = field.replace(/\.label$/, "").slice(1, -1);
+    const attr = attributes.find((attribute) => attribute.name === name);
+    const values = object.attributes.find((attribute) => attribute.objectTypeAttributeId === attr?.id)?.objectAttributeValues ?? [];
+    const actuals = field === "Key" ? [object.objectKey] : values.map((entry) =>
+      field.endsWith(".label") ? entry.referencedObject?.label ?? "" : entry.referencedObject?.objectKey ?? entry.value ?? "",
+    );
+    return actuals.some((actual) => operator === "=" ? actual.toLowerCase() === value.toLowerCase() : actual.toLowerCase().includes(value.toLowerCase()));
   }));
 }
 
@@ -171,7 +194,7 @@ if (params.get("mode") === "assets" || params.get("mode") === "presets" || listM
   useUi.setState({ editing: null, staleAssets: {}, search: "", rawAql: "" });
   createRoot(root).render(
     <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-      <div className="flex h-screen flex-col"><AssetsPage /></div>
+      <TooltipProvider><div className="flex h-screen flex-col">{searchMode && <TitleBar />}<AssetsPage /></div></TooltipProvider>
     </QueryClientProvider>,
   );
 } else {

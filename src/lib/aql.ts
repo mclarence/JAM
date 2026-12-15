@@ -81,14 +81,26 @@ export interface BuildQueryInput {
   sort?: { attrName: string; desc: boolean } | null;
 }
 
-/** `(Key = … OR attr LIKE … )` across the key and text-searchable attributes. */
-export function allFieldsClause(term: string, attributes: ObjectTypeAttribute[]) {
+/** Matches a reference key or a substring of the referenced object's label. */
+function referenceSearchClause(attr: ObjectTypeAttribute, term: string) {
+  const field = aqlAttr(attr.name);
+  const value = aqlString(term);
+  return `(${field} = ${value} OR ${field}.label LIKE ${value})`;
+}
+
+/** Searches keys and text attributes, optionally including referenced object labels. */
+export function allFieldsClause(term: string, attributes: ObjectTypeAttribute[], includeReferences = false) {
   const v = aqlString(term);
   const clauses = new Set<string>([`Key = ${v}`]);
   attributes
-    .filter((a) => !a.hidden && !isTextarea(a) && (a.label || isTextSearchable(a)))
+    .filter((a) => !a.hidden && !isTextarea(a) && (!includeReferences || a.type !== AttrType.ObjectReference) && (a.label || isTextSearchable(a)))
     .slice(0, 20)
     .forEach((a) => clauses.add(`${aqlAttr(a.name)} LIKE ${v}`));
+  if (includeReferences) {
+    attributes
+      .filter((a) => !a.hidden && a.type === AttrType.ObjectReference)
+      .forEach((a) => clauses.add(referenceSearchClause(a, term)));
+  }
   return `(${[...clauses].join(" OR ")})`;
 }
 
@@ -109,9 +121,11 @@ export function buildAssetsQuery({
     if (searchField === SEARCH_KEY) {
       parts.push(`Key = ${v}`);
     } else if (field) {
-      parts.push(`${aqlAttr(field.name)} ${searchOperator(field)} ${v}`);
+      parts.push(field.type === AttrType.ObjectReference
+        ? referenceSearchClause(field, term)
+        : `${aqlAttr(field.name)} ${searchOperator(field)} ${v}`);
     } else {
-      parts.push(allFieldsClause(term, attributes));
+      parts.push(allFieldsClause(term, attributes, true));
     }
   }
   if (rawAql?.trim()) parts.push(`(${rawAql.trim()})`);
